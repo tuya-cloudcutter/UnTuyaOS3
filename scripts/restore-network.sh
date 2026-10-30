@@ -20,6 +20,11 @@ fi
 
 command -v rfkill >/dev/null 2>&1 && $SUDO rfkill unblock wifi 2>/dev/null
 
+# Both managers can be active at once, so each is handled independently rather
+# than picking one. dhcpcd goes first: its `iw disconnect` would otherwise tear
+# down a connection NetworkManager had just made.
+HANDLED=0
+
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dhcpcd 2>/dev/null; then
     # dhcpcd (with its wpa_supplicant hook) manages the interface: restarting
     # it drops the device AP, reconnects the normal network, and rewrites
@@ -28,13 +33,20 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet dhcpcd 2>
     $SUDO iw dev "$IFACE" disconnect 2>/dev/null
     $SUDO systemctl restart dhcpcd >/dev/null 2>&1
     sleep 3
-elif command -v NetworkManager >/dev/null 2>&1 && command -v nmcli >/dev/null 2>&1; then
-    # NetworkManager: hand the device back to it to reconnect automatically.
+    HANDLED=1
+fi
+
+if command -v nmcli >/dev/null 2>&1 && [ "$(nmcli -t -f RUNNING general 2>/dev/null)" = running ]; then
+    # NetworkManager is running (connect.sh sets the interface unmanaged for the
+    # run): mark it managed again and reconnect.
     printf 'Restoring networking on %s (NetworkManager)...\n' "$IFACE"
     $SUDO nmcli dev set "$IFACE" managed yes >/dev/null 2>&1
     $SUDO nmcli dev connect "$IFACE" >/dev/null 2>&1
     sleep 3
-else
+    HANDLED=1
+fi
+
+if [ "$HANDLED" -eq 0 ]; then
     # No known manager: leave the interface up but disconnected.
     printf 'Leaving %s up but disconnected...\n' "$IFACE"
     $SUDO ip link set "$IFACE" up 2>/dev/null

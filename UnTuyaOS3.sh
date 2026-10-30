@@ -9,9 +9,10 @@
 # Then, if every step succeeded, it runs scripts/ap-ota.py with the selected
 # firmware ($UNTUYAOS3_FIRMWARE) as the first argument, while still connected.
 #
-# Before exiting (success or failure), it disconnects the interface connect.sh
-# joined (UNTUYAOS3_IFACE) via `iw`, but only if it is still connected to the
-# SSID that was joined (UNTUYAOS3_SSID), leaving other links untouched.
+# Before exiting (success, failure or Ctrl-C), it hands the interface connect.sh
+# used (UNTUYAOS3_IFACE) back to the system network manager via
+# scripts/restore-network.sh. If NetworkManager managed that interface,
+# connect.sh set it unmanaged for the run and this sets it managed again.
 #
 # This is the entry point; run it directly (it performs every step itself,
 # including the OTA upload, so it does not need to be sourced):
@@ -124,6 +125,42 @@ if [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
     [ -n "$_UNTUYAOS3_RESOLV_SNAP" ] && cat /etc/resolv.conf > "$_UNTUYAOS3_RESOLV_SNAP" 2>/dev/null
 fi
 
+# Before exiting, restore normal networking on the interface connect.sh used.
+# We took it off its usual network to join the device AP; if we just left it
+# disconnected, the interface's DNS source is gone and /etc/resolv.conf ends up
+# empty. Handing it back to the system network manager reconnects it to its
+# configured network and repopulates DNS. connect.sh exports UNTUYAOS3_IFACE
+# once it has taken the interface over (set unmanaged in NetworkManager, or
+# associated). When executed this runs from an EXIT trap, so it also covers
+# Ctrl-C during the scan loop and failed steps; when sourced it is called
+# directly at the end (a trap would leak into the caller's shell).
+_untuyaos3_cleanup() {
+    if [ -n "${UNTUYAOS3_IFACE:-}" ]; then
+        _UNTUYAOS3_SUDO=""
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+            _UNTUYAOS3_SUDO="sudo"
+        fi
+        bash "${_UNTUYAOS3_DIR}/scripts/restore-network.sh" "$UNTUYAOS3_IFACE"
+
+        # Restore the exact pre-run /etc/resolv.conf as the final action. The
+        # file is shared by ALL interfaces, so a DHCP client wiping it while we
+        # used Wi-Fi also kills DNS on ethernet. Putting back the snapshot
+        # (captured when DNS worked) restores every interface's servers
+        # regardless of what was written.
+        if [ -n "$_UNTUYAOS3_RESOLV_SNAP" ]; then
+            $_UNTUYAOS3_SUDO cp "$_UNTUYAOS3_RESOLV_SNAP" /etc/resolv.conf 2>/dev/null
+        fi
+        unset _UNTUYAOS3_SUDO
+    fi
+
+    # Remove the resolv.conf snapshot file.
+    [ -n "$_UNTUYAOS3_RESOLV_SNAP" ] && rm -f "$_UNTUYAOS3_RESOLV_SNAP" 2>/dev/null
+    unset _UNTUYAOS3_RESOLV_SNAP _UNTUYAOS3_DIR
+}
+if [ "$_UNTUYAOS3_SOURCED" = 0 ]; then
+    trap _untuyaos3_cleanup EXIT
+fi
+
 # Skip installing requirements when they are already provided (Docker image).
 _UNTUYAOS3_STEPS="install-requirements.sh select-platform.sh connect.sh"
 if [ "${UNTUYAOS3_SKIP_INSTALL:-0}" = 1 ]; then
@@ -181,35 +218,11 @@ fi
 unset _UNTUYAOS3_OPTS _step _script _UNTUYAOS3_VERBOSE _UNTUYAOS3_HELP _arg \
       _UNTUYAOS3_STEPS _UNTUYAOS3_IFACE_ARG _UNTUYAOS3_PLATFORM_ARG _UNTUYAOS3_FIRMWARE_ARG
 
-# Before exiting, restore normal networking on the interface connect.sh used.
-# We took it off its usual network to join the device AP; if we just left it
-# disconnected, the interface's DNS source is gone and /etc/resolv.conf ends up
-# empty. Handing it back to the system network manager reconnects it to its
-# configured network and repopulates DNS. connect.sh exports UNTUYAOS3_IFACE
-# only after it successfully associates.
-if [ -n "${UNTUYAOS3_IFACE:-}" ]; then
-    _UNTUYAOS3_SUDO=""
-    if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-        _UNTUYAOS3_SUDO="sudo"
-    fi
-    bash "${_UNTUYAOS3_DIR}/scripts/restore-network.sh" "$UNTUYAOS3_IFACE"
-
-    # Restore the exact pre-run /etc/resolv.conf as the final action. The file
-    # is shared by ALL interfaces, so a DHCP client wiping it while we used Wi-Fi
-    # also kills DNS on ethernet. Putting back the snapshot (captured when DNS
-    # worked) restores every interface's servers regardless of what was written.
-    if [ -n "$_UNTUYAOS3_RESOLV_SNAP" ]; then
-        $_UNTUYAOS3_SUDO cp "$_UNTUYAOS3_RESOLV_SNAP" /etc/resolv.conf 2>/dev/null
-    fi
-    unset _UNTUYAOS3_SUDO
-fi
-
-# Remove the resolv.conf snapshot file.
-[ -n "$_UNTUYAOS3_RESOLV_SNAP" ] && rm -f "$_UNTUYAOS3_RESOLV_SNAP" 2>/dev/null
-unset _UNTUYAOS3_RESOLV_SNAP _UNTUYAOS3_DIR
-
-# Propagate the final status: return to a sourced caller, exit when executed.
+# Propagate the final status: return to a sourced caller, exit when executed
+# (the EXIT trap then restores networking).
 if [ "$_UNTUYAOS3_SOURCED" = 1 ]; then
+    _untuyaos3_cleanup
+    unset -f _untuyaos3_cleanup
     unset _UNTUYAOS3_SOURCED
     return "$_UNTUYAOS3_RC"
 fi

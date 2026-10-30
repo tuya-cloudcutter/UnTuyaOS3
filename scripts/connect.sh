@@ -5,6 +5,8 @@
 #              first match.
 #
 # Requires: iw, ip, and root privileges (scanning/connecting need CAP_NET_ADMIN).
+# If NetworkManager manages the interface, it is set unmanaged for the run; the
+# caller (UnTuyaOS3.sh -> restore-network.sh) hands it back on exit.
 #
 # Sourcing-safe: when sourced it returns instead of exiting (so it never closes
 # your shell), and it restores shell options and helper functions on the way out.
@@ -39,6 +41,17 @@ clear_link_dns() {
         resolvconf -d "$1.udhcpc" >/dev/null 2>&1
         resolvconf -d "$1" >/dev/null 2>&1
     fi
+}
+
+# Is NetworkManager running and managing interface $1? "unmanaged" is the only
+# device state meaning NM leaves it alone (unavailable/disconnected/etc. are
+# all managed).
+nm_manages() {
+    local st
+    command -v nmcli >/dev/null 2>&1 || return 1
+    [ "$(nmcli -t -f RUNNING general 2>/dev/null)" = running ] || return 1
+    st="$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v d="$1" '$1==d{print $2; exit}')"
+    [ -n "$st" ] && [ "$st" != unmanaged ]
 }
 
 # Parse scan output on stdin; arg: <ssid-regex>. Prints matching open SSIDs.
@@ -78,6 +91,20 @@ __connect_main() {
     [ -n "$iface" ] || { die "no wireless interface found (try: connect.sh <iface>)"; return 1; }
     # A mistyped interface would otherwise make the scan loop below retry forever.
     iw dev "$iface" info >/dev/null 2>&1 || { die "'$iface' is not a wireless interface"; return 1; }
+
+    # If NetworkManager manages this interface it will fight us: re-scanning,
+    # dropping the association, or running its own DHCP. Mark it unmanaged for
+    # this run. UNTUYAOS3_IFACE is exported now (not only after association) so
+    # the caller hands the interface back to NetworkManager on every exit path.
+    if nm_manages "$iface"; then
+        printf 'NetworkManager manages %s; setting it unmanaged for this run\n' "$iface"
+        if nmcli dev set "$iface" managed no >/dev/null 2>&1; then
+            export UNTUYAOS3_IFACE="$iface"
+            sleep 1   # let NetworkManager release the interface
+        else
+            printf 'warning: could not set %s unmanaged; NetworkManager may interfere\n' "$iface" >&2
+        fi
+    fi
 
     # Unblock the radio (rfkill soft-block) and bring the interface up. Both an
     # rfkill block and a DOWN link make scans fail with "Network is down (-100)".
@@ -191,7 +218,7 @@ __UNT_RC=$?
 # Restore caller's shell options and clean up helpers (sourcing-safe).
 eval "$__UNT_OPTS"
 unset __UNT_OPTS __UNT_IFACE_ARG
-unset -f die parse_scan bring_up clear_link_dns 2>/dev/null
+unset -f die parse_scan bring_up clear_link_dns nm_manages 2>/dev/null
 if [ "$__UNT_SOURCED" = 1 ]; then
     unset __UNT_SOURCED
     return "$__UNT_RC"
