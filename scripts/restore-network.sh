@@ -40,6 +40,14 @@ if command -v nmcli >/dev/null 2>&1 && [ "$(nmcli -t -f RUNNING general 2>/dev/n
     # NetworkManager is running (connect.sh sets the interface unmanaged for the
     # run): mark it managed again and reconnect.
     printf 'Restoring networking on %s (NetworkManager)...\n' "$IFACE"
+
+    # If connect.sh used the NM fallback path it created a temporary profile;
+    # clean it up so it doesn't linger in the user's connection list.
+    if [ -n "${UNTUYAOS3_NM_CON:-}" ]; then
+        $SUDO nmcli connection down "$UNTUYAOS3_NM_CON" 2>/dev/null
+        $SUDO nmcli connection delete "$UNTUYAOS3_NM_CON" 2>/dev/null
+    fi
+
     $SUDO nmcli dev set "$IFACE" managed yes >/dev/null 2>&1
     $SUDO nmcli dev connect "$IFACE" >/dev/null 2>&1
     sleep 3

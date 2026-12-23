@@ -151,23 +151,83 @@ __connect_main() {
     bring_up "$iface"
     iw dev "$iface" disconnect 2>/dev/null
 
-    # `iw connect` works for open (unencrypted) networks. `-w` waits for the
-    # association to finish (or fail) so a real error is reported, not a race.
-    # Note: iw's connect takes no `--` separator.
-    printf 'Connecting...\n'
-    iw dev "$iface" connect -w "$match" || { die "failed to associate with '$match'"; return 1; }
-
     # Record the interface and SSID we joined so the caller can scope a later
     # disconnect to exactly this link (and verify it's still the one connected).
     export UNTUYAOS3_IFACE="$iface"
     export UNTUYAOS3_SSID="$match"
 
-    # Obtain an IP via DHCP, but preserve /etc/resolv.conf. The Tuya AP's lease
-    # advertises a bogus DNS server that the DHCP client would write into the
-    # global /etc/resolv.conf, breaking name resolution on every interface. So
-    # snapshot resolv.conf, run a one-shot DHCP client (no lingering daemon to
-    # re-clobber it), then restore it exactly - including if it was a symlink
-    # (e.g. the systemd-resolved stub).
+    # --- Connection: try iw first, fall back to NetworkManager ---------------
+    # `iw connect` works for open networks and has no dependency beyond iw.
+    # However, some drivers (notably Intel iwlwifi AX200/AX210/AX211) fail to
+    # maintain the association with the device AP because it omits WMM parameters
+    # from AssocResp. The kernel logs "AP bug: WMM param missing from AssocResp"
+    # and the driver eventually self-disconnects. NetworkManager handles this
+    # more gracefully by retrying internally, so we fall back to it when iw
+    # connect fails and nmcli is available.
+
+    # Extract the BSSID for this SSID from the last scan, so the NM fallback
+    # can pin the connection and avoid re-scanning with a randomised MAC.
+    local bssid=""
+    bssid="$(printf '%s\n' "$raw" | awk -v ssid="$match" '
+        /^BSS / { gsub(/[()]/, ""); b=$2 }
+        /^\t*SSID:/ { sub(/^[ \t]*SSID:[ ]?/, ""); if ($0 == ssid) { print b; exit } }
+    ')"
+
+    printf 'Connecting...\n'
+    local __UNT_CONNECTED=0
+
+    # Attempt 1: iw connect (works on RPi and minimal systems without NM).
+    if iw dev "$iface" connect -w "$match" 2>/dev/null; then
+        # Verify the link is actually up (iw connect can return 0 on timeout).
+        sleep 1
+        if iw dev "$iface" link 2>/dev/null | grep -q 'Connected'; then
+            __UNT_CONNECTED=1
+        fi
+    fi
+
+    # Attempt 2: NetworkManager (handles WMM-less APs and driver quirks).
+    if [ "$__UNT_CONNECTED" -eq 0 ] && command -v nmcli >/dev/null 2>&1; then
+        printf 'iw connect failed; trying NetworkManager...\n'
+
+        # Re-enable NM management for this interface so it can connect.
+        nmcli dev set "$iface" managed yes 2>/dev/null
+        sleep 2
+
+        # Create a temporary connection profile. Pin the BSSID to avoid
+        # re-scanning with a randomised MAC (which loses the target AP).
+        # Use the real hardware MAC to match what the AP already saw.
+        local __UNT_NM_CON="untuyaos3-${match}"
+        nmcli connection delete "$__UNT_NM_CON" 2>/dev/null
+        local nm_add_args="type wifi con-name $__UNT_NM_CON ifname $iface ssid $match"
+        nm_add_args="$nm_add_args wifi.cloned-mac-address permanent"
+        nm_add_args="$nm_add_args connection.autoconnect no"
+        [ -n "$bssid" ] && nm_add_args="$nm_add_args wifi.bssid $bssid"
+        # shellcheck disable=SC2086
+        nmcli connection add $nm_add_args 2>/dev/null
+
+        if nmcli connection up "$__UNT_NM_CON" 2>/dev/null; then
+            sleep 3
+            if iw dev "$iface" link 2>/dev/null | grep -q 'Connected'; then
+                __UNT_CONNECTED=1
+                # NM handles DHCP itself; mark that we used the NM path so the
+                # cleanup function knows to delete the temporary profile.
+                export UNTUYAOS3_NM_CON="$__UNT_NM_CON"
+            fi
+        fi
+
+        if [ "$__UNT_CONNECTED" -eq 0 ]; then
+            # NM also failed; clean up and restore unmanaged state.
+            nmcli connection delete "$__UNT_NM_CON" 2>/dev/null
+            nmcli dev set "$iface" managed no 2>/dev/null
+        fi
+    fi
+
+    [ "$__UNT_CONNECTED" -eq 1 ] || { die "failed to associate with '$match'"; return 1; }
+
+    # --- Obtain an IP address ------------------------------------------------
+    # Snapshot resolv.conf before DHCP. The device AP's lease advertises a bogus
+    # DNS server that the DHCP client would write into /etc/resolv.conf, breaking
+    # name resolution on every interface. We restore it afterwards.
     local __UNT_RESOLV_WAS=""
     if [ -L /etc/resolv.conf ]; then
         __UNT_RESOLV_WAS="link:$(readlink /etc/resolv.conf)"
@@ -176,35 +236,28 @@ __connect_main() {
         cat /etc/resolv.conf > "${__UNT_RESOLV_WAS#file:}" 2>/dev/null
     fi
 
-    if command -v dhclient >/dev/null 2>&1; then
-        dhclient -1 "$iface" >/dev/null 2>&1
-        # Stop the dhclient daemon but keep the address (-x does not release),
-        # so it can't renew and rewrite resolv.conf after we restore it.
-        dhclient -x "$iface" >/dev/null 2>&1
-    elif command -v dhcpcd >/dev/null 2>&1; then
-        # -1 one-shot, -p keep the address after exit, --nohook resolv.conf so
-        # dhcpcd never touches DNS at all.
-        dhcpcd -1 -p --nohook resolv.conf "$iface" >/dev/null 2>&1
-    elif command -v udhcpc >/dev/null 2>&1; then
-        # -q quits once a lease is obtained (no lingering daemon).
-        udhcpc -i "$iface" -q -n >/dev/null 2>&1
+    # If NM connected us it also ran DHCP; skip manual DHCP in that case.
+    if [ -z "${UNTUYAOS3_NM_CON:-}" ]; then
+        if command -v dhclient >/dev/null 2>&1; then
+            dhclient -1 "$iface" >/dev/null 2>&1
+            dhclient -x "$iface" >/dev/null 2>&1
+        elif command -v dhcpcd >/dev/null 2>&1; then
+            dhcpcd -1 -p --nohook resolv.conf "$iface" >/dev/null 2>&1
+        elif command -v udhcpc >/dev/null 2>&1; then
+            udhcpc -i "$iface" -q -n >/dev/null 2>&1
+        fi
     fi
 
-    # Restore resolv.conf to its exact pre-DHCP state (covers the plain-file
-    # case where the DHCP client overwrote /etc/resolv.conf directly).
+    # Restore resolv.conf to its exact pre-DHCP state.
     case "$__UNT_RESOLV_WAS" in
         link:*) ln -sf "${__UNT_RESOLV_WAS#link:}" /etc/resolv.conf 2>/dev/null ;;
         file:*) cat "${__UNT_RESOLV_WAS#file:}" > /etc/resolv.conf 2>/dev/null
                 rm -f "${__UNT_RESOLV_WAS#file:}" ;;
     esac
 
-    # On systemd-resolved / resolvconf systems the DHCP client registers the
-    # AP's DNS *per-link* through a channel the file restore above doesn't undo.
-    # Clear this interface's DNS so the bogus server isn't used system-wide.
     clear_link_dns "$iface"
 
-    # Without an address the OTA upload can't reach the device, so fail here
-    # with a clear message instead of a socket timeout later.
+    # Without an address the OTA upload can't reach the device.
     local addr
     addr="$(ip -4 -o addr show dev "$iface" | awk '{print $4; exit}')"
     [ -n "$addr" ] || { die "DHCP did not assign an address on '$iface'"; return 1; }
